@@ -108,6 +108,9 @@ def main():
     for path in obj.rglob('*'):
         if path.is_file() and (path.suffix in ['.o', '.cpo'] or path.name.startswith('mach.development.')):
             path.unlink()
+    if 'CONFIG_XNU_SOURCE_MOCKFS=y' in config.read_text():
+        run([sys.executable, str(ROOT / 'scripts/apply-mockfs-cs-guards.py'), str(ctx.tree)],
+            cwd=ROOT, env=os.environ.copy())
     print('Final pass: require the full selected source-kernel link', flush=True)
     run(['bash', script], cwd=ctx.tree, env=env, log_file=ctx.logs / 'kernel.log')
     source = obj / 'mach.development.bcm2837.unstripped.noctf'
