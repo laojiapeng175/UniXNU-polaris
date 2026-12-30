@@ -80,6 +80,23 @@ def main():
     env.update(kernel.version_env(modules))
     env.update(JOBS=str(args.jobs), PATH=kernel.toolchain_path(), MAKEFLAGS='-k')
     script = ctx.tree / 'scripts/build-xnu-4k-baseline.sh'
+    if 'CONFIG_XNU_SOURCE_MOCKFS=y' in config.read_text():
+        # Hook after git-apply loop and installhdrs block in final pass so
+        # zzz-boot-progress.patch reverse-check is unaffected and EXPORT_HDRS
+        # receives our boot_progress.h.
+        bs_text = script.read_text()
+        marker = '# MOCKFS_BOOT_PROGRESS_HOOK'
+        if marker not in bs_text:
+            target = 'if [ ! -f "$KERNEL_SDKROOT/usr/local/lib/kernel/libfirehose_kernel.a" ]; then'
+            assert bs_text.count(target) == 1, 'firehose anchor not unique'
+            inject = (
+                marker + '\n'
+                'if [ "${MOCKFS_BOOT_PROGRESS_HOOK:-0}" = 1 ]; then\n'
+                f'  python3 "{ROOT / "scripts/apply-mockfs-boot-progress.py"}" "$ROOT"\n'
+                'fi\n'
+            )
+            bs_text = bs_text.replace(target, inject + target, 1)
+            script.write_text(bs_text)
     obj = ctx.tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
     bootstrap = dict(env, XNU_SOURCE_CORECRYPTO14='0', XNU_SOURCE_PTHREAD='0',
                      XNU_ARM_DT_PLATFORM='0', XNU_ARMCPU='0', XNU_NATIVE_ARCH_TIMER='0',
@@ -112,7 +129,10 @@ def main():
         run([sys.executable, str(ROOT / 'scripts/apply-mockfs-cs-guards.py'), str(ctx.tree)],
             cwd=ROOT, env=os.environ.copy())
     print('Final pass: require the full selected source-kernel link', flush=True)
-    run(['bash', script], cwd=ctx.tree, env=env, log_file=ctx.logs / 'kernel.log')
+    final_env = dict(env)
+    if 'CONFIG_XNU_SOURCE_MOCKFS=y' in config.read_text() and os.environ.get('MOCKFS_BOOT_PROGRESS') == '1':
+        final_env['MOCKFS_BOOT_PROGRESS_HOOK'] = '1'
+    run(['bash', script], cwd=ctx.tree, env=final_env, log_file=ctx.logs / 'kernel.log')
     source = obj / 'mach.development.bcm2837.unstripped.noctf'
     data = source.read_bytes()
     if struct.unpack_from('<4I', data) != (0xfeedfacf, 0x100000c, 0, 2):
