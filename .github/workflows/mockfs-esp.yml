@@ -1,0 +1,113 @@
+name: mockfs kernel and ESP image
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: 'configs/ defconfig name (with or without .toml extension as script expects)'
+        default: 'polaris_mockfs_defconfig'
+        type: string
+      extra_kernel_args:
+        description: 'Extra kernel boot-args appended to unixnu.toml args (e.g. rd=...)'
+        default: ''
+        type: string
+      no_probe:
+        description: 'Pass --no-probe to make-payload-esp.py (skip on-screen stage bars and panic screen)'
+        default: 'false'
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 37987aea410691df3c1e0e146a1bfd6127932149
+          path: out/upstream
+          fetch-depth: 0
+      - name: Install build dependencies
+        run: brew install cmake ninja unifdef llvm lld
+      - name: Build polaris kernel via upstream platform script
+        run: |
+          set -euo pipefail
+          XC=/Applications/Xcode_26.2.app
+          test -d "$XC" || { echo "Xcode_26.2.app missing; listing:"; ls /Applications; exit 1; }
+          sudo xcode-select -s "$XC"
+          python3 scripts/build-platform-kernel.py --base out/upstream -j 4 --defconfig "${{ inputs.defconfig }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mockfs-kernel-results
+          path: out/native/polaris/kernel/
+  esp:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download kernel and verified EFI artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download -R "$GITHUB_REPOSITORY" "${{ github.run_id }}" -n mockfs-kernel-results -D out/kernel
+          gh run download -R "$GITHUB_REPOSITORY" 52672713510 -n efi-results -D out/efi
+          ls -la out/kernel
+          test -f out/efi/efi/Build/Out/AARCH64-DEBUG/UniXNU.efi
+          test -f out/efi/loader/build/DarwinBoot/DEBUG_GCC/AARCH64/DarwinBoot.efi
+      - name: Assemble payload ESP and pack 128MiB FAT32 esp.img
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y mtools clang llvm lld
+          EXTRA=""
+          if [ "${{ inputs.no_probe }}" = "true" ]; then EXTRA="--no-probe"; fi
+          python3 scripts/make-payload-esp.py --kernel out/kernel/kernel.macho --efi out/efi --out out/polaris-esp --cpus 1 $EXTRA
+          if [ -n "${{ inputs.extra_kernel_args }}" ]; then
+            python3 - <<'PY'
+from pathlib import Path
+p = Path('out/polaris-esp/EFI/UniXNU/unixnu.toml')
+t = p.read_text()
+lines = []
+for line in t.splitlines():
+    if line.startswith('args = '):
+        cur = line[len('args = '):].strip().strip('"')
+        line = 'args = "' + cur + ' ${{ inputs.extra_kernel_args }}"'
+    lines.append(line)
+p.write_text('\n'.join(lines) + '\n')
+PY
+          fi
+          echo "=== final unixnu.toml ==="
+          cat out/polaris-esp/EFI/UniXNU/unixnu.toml
+          cat > startup.nsh <<'SH'
+@echo off
+if exist fs0:\EFI\BOOT\BOOTAA64.EFI then
+  fs0:
+  \EFI\BOOT\BOOTAA64.EFI
+endif
+if exist fs1:\EFI\BOOT\BOOTAA64.EFI then
+  fs1:
+  \EFI\BOOT\BOOTAA64.EFI
+endif
+if exist fs2:\EFI\BOOT\BOOTAA64.EFI then
+  fs2:
+  \EFI\BOOT\BOOTAA64.EFI
+endif
+SH
+          truncate -s 128M esp.img
+          mformat -i esp.img -v POLARISESP ::
+          mcopy -s -i esp.img out/polaris-esp/EFI ::/
+          mcopy -i esp.img startup.nsh ::/startup.nsh
+          mdir -i esp.img ::/ > listing-root.txt
+          mdir -i esp.img ::/EFI/UniXNU/Payloads/ > listing.txt
+          cat listing-root.txt
+          cat listing.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mockfs-esp-image
+          path: |
+            esp.img
+            listing.txt
+            listing-root.txt
+            out/polaris-esp/esp.json
