@@ -7,9 +7,6 @@ CONFIG_XNU_ARMCPU=y
 CONFIG_XNU_NATIVE_ARCH_TIMER=y
 CONFIG_XNU_NATIVE_PAN=y
 CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
-# mockfs root milestone: register mockfs in VFS and link libmockfs_fixture.a.
-# Requires ARMCPU + SOURCE_PTHREAD (both enabled above). Pure source kernel
-# (original_components_prelinked=False) so Route A probes + FIPS reseal apply.
 CONFIG_XNU_SOURCE_MOCKFS=y
 # CONFIG_XNU_ARMVIRT_PLATFORM is not set
 # CONFIG_XNU_SHENG_PMGR is not set

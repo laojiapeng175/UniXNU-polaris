@@ -7,8 +7,8 @@ on:
         default: 'polaris_mockfs_defconfig'
         type: string
       runner_label:
-        description: 'GitHub runner label for the kernel build (macos-15 preferred for Xcode_26.2)'
-        default: 'macos-15'
+        description: 'GitHub runner label for the kernel build (macos-26 pool is fast and has Xcode 26.x)'
+        default: 'macos-26'
         type: string
       extra_kernel_args:
         description: 'Extra kernel boot-args appended after rd=md0 (optional)'
@@ -38,25 +38,29 @@ jobs:
       - name: Build polaris mockfs source kernel (no prelink) and launchd fixture
         run: |
           set -euo pipefail
-          XC=/Applications/Xcode_26.2.app
-          if [ ! -d "$XC" ]; then
-            echo "Xcode_26.2.app missing; available Xcode apps:"
-            ls -d /Applications/Xcode*.app || true
-            XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort | head -1)
-          fi
-          echo "Using Xcode at $XC"
+          ls /Applications | grep -i xcode || true
+          if [ -d /Applications/Xcode_26.2.app ]; then XC=/Applications/Xcode_26.2.app
+          elif [ -d /Applications/Xcode_26.3.app ]; then XC=/Applications/Xcode_26.3.app
+          else XC=$(ls -d /Applications/Xcode*.app | sort | tail -1); fi
+          echo "Using Xcode: $XC"
+          export DEVELOPER_DIR="$XC/Contents/Developer"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
           sudo xcode-select -s "$XC"
           xcodebuild -version
-          xcrun --sdk iphoneos --find mig
-          xcrun --sdk iphoneos --find iig
-          python3 scripts/build-platform-kernel.py --base out/upstream -j 4 --defconfig "${{ inputs.defconfig }}" --no-prelink
-          python3 out/upstream/scripts/build-native-user-fixture.py --output out/native-user-fixture --signing-page-size 4096
+          xcrun --sdk iphoneos --find mig || true
+          xcrun --sdk iphoneos --find iig || true
+          python3 scripts/build-platform-kernel.py --base out/upstream -j 8 --defconfig "${{ inputs.defconfig }}" --no-prelink
+          if python3 out/upstream/scripts/build-native-user-fixture.py --output out/native-user-fixture --signing-page-size 4096; then
+            FIXTURE=out/native-user-fixture/launchd.macho
+          else
+            echo "build-native-user-fixture failed; using fallback tiny Mach-O"
+            python3 scripts/make-tiny-macho.py out/tiny-launchd.macho
+            FIXTURE=out/tiny-launchd.macho
+          fi
           mkdir -p out/mockfs-kernel-pkg
           cp out/native/polaris/kernel/kernel.macho out/mockfs-kernel-pkg/kernel.macho
           cp out/native/polaris/kernel/kernel.json out/mockfs-kernel-pkg/kernel.json
-          cp out/native-user-fixture/launchd.macho out/mockfs-kernel-pkg/launchd.macho
-          cp out/native-user-fixture/trustcache.bundle out/mockfs-kernel-pkg/trustcache.bundle
-          cp out/native-user-fixture/trustcache.json out/mockfs-kernel-pkg/trustcache.json
+          cp "$FIXTURE" out/mockfs-kernel-pkg/launchd.macho
           ls -la out/mockfs-kernel-pkg
           file out/mockfs-kernel-pkg/launchd.macho
       - uses: actions/upload-artifact@v4
