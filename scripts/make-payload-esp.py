@@ -46,6 +46,10 @@ def main():
     parser.add_argument('--owned-memory-size', type=lambda v: int(v, 0), default=0x40000000)
     parser.add_argument('--no-probe', action='store_true',
                         help='skip the boot-progress/panic probes on the ESP kernel copy')
+    parser.add_argument('--initrd', type=Path, default=None,
+                        help='optional root/initrd image copied to Payloads/ and referenced via initrd= in unixnu.toml; adds RAMDisk ADT placeholder')
+    parser.add_argument('--kernel-arg', action='append', default=[],
+                        help='extra kernel boot-arg token appended to command line (repeatable)')
     parser.add_argument('--probe-extra', default='',
                         help='extra patch-xnu-entry-probe arguments (default: --no-reset); e.g. --reset-after _PE_init_platform --in _arm_init --reset-delay 8')
     args = parser.parse_args()
@@ -77,12 +81,15 @@ def main():
                        for value in kernel_args]
     else:
         kernel_args.append(f'cpus={args.cpus}')
+    for extra_arg in args.kernel_arg:
+        kernel_args.extend(extra_arg.split())
 
     adt_tool = load_module('polaris_adt', ROOT / 'scripts/make-polaris-adt.py')
     prefix = load_module('cpu_prefix', ROOT / 'scripts/check-cpu-prefix.py')
     adt = adt_tool.build(cpu_count=args.cpus,
                          dram_size=adt_tool.DRAM_SIZE_6 if args.ram == 6 else adt_tool.DRAM_SIZE_8,
-                         owned_memory_size=args.owned_memory_size)
+                         owned_memory_size=args.owned_memory_size,
+                         root_ramdisk=args.initrd is not None)
     try:
         prefix.validate(adt, ' '.join(kernel_args))
     except ValueError as error:
@@ -125,7 +132,13 @@ def main():
         f'title = "{payload["title"]}"\n'
         'type = "xnu"\n'
         'path = "Payloads/kernel.macho"\n'
-        f'args = "{" ".join(kernel_args)}"\n', encoding='utf-8')
+        + (f'initrd = "Payloads/{args.initrd.name}"\n' if args.initrd is not None else '')
+        + f'args = "{" ".join(kernel_args)}"\n', encoding='utf-8')
+    if args.initrd is not None:
+        initrd_src = args.initrd.resolve()
+        if not initrd_src.is_file():
+            parser.error(f'initrd image not found: {initrd_src}')
+        shutil.copyfile(initrd_src, out / 'EFI/UniXNU/Payloads' / initrd_src.name)
     (out / 'esp.json').write_text(json.dumps({
         'kernel_sha256': report['kernel_sha256'],
         'kernel_bytes': len(data), 'cpus': args.cpus, 'ram_gib': args.ram,

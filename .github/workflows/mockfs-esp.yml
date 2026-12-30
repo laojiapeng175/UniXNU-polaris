@@ -3,15 +3,19 @@ on:
   workflow_dispatch:
     inputs:
       defconfig:
-        description: 'configs/ defconfig name (with or without .toml extension as script expects)'
+        description: 'configs/ defconfig name'
         default: 'polaris_mockfs_defconfig'
         type: string
+      runner_label:
+        description: 'GitHub runner label for the kernel build (macos-15 preferred for Xcode_26.2)'
+        default: 'macos-15'
+        type: string
       extra_kernel_args:
-        description: 'Extra kernel boot-args appended to unixnu.toml args (e.g. rd=...)'
+        description: 'Extra kernel boot-args appended after rd=md0 (optional)'
         default: ''
         type: string
       no_probe:
-        description: 'Pass --no-probe to make-payload-esp.py (skip on-screen stage bars and panic screen)'
+        description: 'Pass --no-probe to make-payload-esp.py (skip stage bars and panic screen)'
         default: 'false'
         type: string
 permissions:
@@ -19,8 +23,8 @@ permissions:
   actions: read
 jobs:
   build:
-    runs-on: macos-15
-    timeout-minutes: 120
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -31,70 +35,87 @@ jobs:
           fetch-depth: 0
       - name: Install build dependencies
         run: brew install cmake ninja unifdef llvm lld
-      - name: Build polaris kernel via upstream platform script
+      - name: Build polaris mockfs source kernel (no prelink) and launchd fixture
         run: |
           set -euo pipefail
           XC=/Applications/Xcode_26.2.app
-          test -d "$XC" || { echo "Xcode_26.2.app missing; listing:"; ls /Applications; exit 1; }
+          if [ ! -d "$XC" ]; then
+            echo "Xcode_26.2.app missing; available Xcode apps:"
+            ls -d /Applications/Xcode*.app || true
+            XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort | head -1)
+          fi
+          echo "Using Xcode at $XC"
           sudo xcode-select -s "$XC"
-          python3 scripts/build-platform-kernel.py --base out/upstream -j 4 --defconfig "${{ inputs.defconfig }}"
+          xcodebuild -version
+          xcrun --sdk iphoneos --find mig
+          xcrun --sdk iphoneos --find iig
+          python3 scripts/build-platform-kernel.py --base out/upstream -j 4 --defconfig "${{ inputs.defconfig }}" --no-prelink
+          python3 out/upstream/scripts/build-native-user-fixture.py --output out/native-user-fixture --signing-page-size 4096
+          mkdir -p out/mockfs-kernel-pkg
+          cp out/native/polaris/kernel/kernel.macho out/mockfs-kernel-pkg/kernel.macho
+          cp out/native/polaris/kernel/kernel.json out/mockfs-kernel-pkg/kernel.json
+          cp out/native-user-fixture/launchd.macho out/mockfs-kernel-pkg/launchd.macho
+          cp out/native-user-fixture/trustcache.bundle out/mockfs-kernel-pkg/trustcache.bundle
+          cp out/native-user-fixture/trustcache.json out/mockfs-kernel-pkg/trustcache.json
+          ls -la out/mockfs-kernel-pkg
+          file out/mockfs-kernel-pkg/launchd.macho
       - uses: actions/upload-artifact@v4
         with:
           name: mockfs-kernel-results
-          path: out/native/polaris/kernel/
+          path: out/mockfs-kernel-pkg/
   esp:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Download kernel and verified EFI artifacts
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           gh run download -R "$GITHUB_REPOSITORY" "${{ github.run_id }}" -n mockfs-kernel-results -D out/kernel
           gh run download -R "$GITHUB_REPOSITORY" 52672713510 -n efi-results -D out/efi
           ls -la out/kernel
+          test -f out/kernel/kernel.macho
+          test -f out/kernel/kernel.json
+          test -f out/kernel/launchd.macho
           test -f out/efi/efi/Build/Out/AARCH64-DEBUG/UniXNU.efi
           test -f out/efi/loader/build/DarwinBoot/DEBUG_GCC/AARCH64/DarwinBoot.efi
-      - name: Assemble payload ESP and pack 128MiB FAT32 esp.img
+      - name: Assemble mockfs payload ESP and pack 128MiB FAT32 esp.img
         run: |
           set -euo pipefail
-          sudo apt-get update && sudo apt-get install -y mtools clang llvm lld
-          EXTRA=""
-          if [ "${{ inputs.no_probe }}" = "true" ]; then EXTRA="--no-probe"; fi
-          python3 scripts/make-payload-esp.py --kernel out/kernel/kernel.macho --efi out/efi --out out/polaris-esp --cpus 1 $EXTRA
-          if [ -n "${{ inputs.extra_kernel_args }}" ]; then
-            python3 - <<'PY'
-from pathlib import Path
-p = Path('out/polaris-esp/EFI/UniXNU/unixnu.toml')
-t = p.read_text()
-lines = []
-for line in t.splitlines():
-    if line.startswith('args = '):
-        cur = line[len('args = '):].strip().strip('"')
-        line = 'args = "' + cur + ' ${{ inputs.extra_kernel_args }}"'
-    lines.append(line)
-p.write_text('\n'.join(lines) + '\n')
-PY
-          fi
+          sudo apt-get update && sudo apt-get install -y mtools
+          EXTRA=(--initrd out/kernel/launchd.macho --kernel-arg rd=md0)
+          if [ "${{ inputs.no_probe }}" = "true" ]; then EXTRA+=(--no-probe); fi
+          if [ -n "${{ inputs.extra_kernel_args }}" ]; then EXTRA+=(--kernel-arg "${{ inputs.extra_kernel_args }}"); fi
+          python3 scripts/make-payload-esp.py --kernel out/kernel/kernel.macho --efi out/efi --out out/polaris-esp --cpus 1 "${EXTRA[@]}"
           echo "=== final unixnu.toml ==="
           cat out/polaris-esp/EFI/UniXNU/unixnu.toml
+          python3 -c 'import tomllib; from pathlib import Path; cfg=tomllib.loads(Path("out/polaris-esp/EFI/UniXNU/unixnu.toml").read_text()); e=[x for x in cfg["entry"] if x.get("type")=="xnu"][0]; assert e.get("initrd")=="Payloads/launchd.macho", e; assert "rd=md0" in e["args"].split(), e["args"]; adt=Path("out/polaris-esp/EFI/UniXNU/Payloads/kernel.macho.adt").read_bytes(); assert b"RAMDisk\x00" in adt; assert Path("out/polaris-esp/EFI/UniXNU/Payloads/launchd.macho").is_file(); print("MOCKFS ESP CONFIG VERIFIED")'
           cat > startup.nsh <<'SH'
-@echo off
-if exist fs0:\EFI\BOOT\BOOTAA64.EFI then
-  fs0:
-  \EFI\BOOT\BOOTAA64.EFI
-endif
-if exist fs1:\EFI\BOOT\BOOTAA64.EFI then
-  fs1:
-  \EFI\BOOT\BOOTAA64.EFI
-endif
-if exist fs2:\EFI\BOOT\BOOTAA64.EFI then
-  fs2:
-  \EFI\BOOT\BOOTAA64.EFI
-endif
-SH
+          @echo off
+          if exist fs0:\EFI\BOOT\BOOTAA64.EFI then
+            fs0:
+            \EFI\BOOT\BOOTAA64.EFI
+          endif
+          if exist fs1:\EFI\BOOT\BOOTAA64.EFI then
+            fs1:
+            \EFI\BOOT\BOOTAA64.EFI
+          endif
+          if exist fs2:\EFI\BOOT\BOOTAA64.EFI then
+            fs2:
+            \EFI\BOOT\BOOTAA64.EFI
+          endif
+          if exist fs3:\EFI\BOOT\BOOTAA64.EFI then
+            fs3:
+            \EFI\BOOT\BOOTAA64.EFI
+          endif
+          if exist fs4:\EFI\BOOT\BOOTAA64.EFI then
+            fs4:
+            \EFI\BOOT\BOOTAA64.EFI
+          endif
+          SH
           truncate -s 128M esp.img
           mformat -i esp.img -v POLARISESP ::
           mcopy -s -i esp.img out/polaris-esp/EFI ::/
@@ -103,11 +124,18 @@ SH
           mdir -i esp.img ::/EFI/UniXNU/Payloads/ > listing.txt
           cat listing-root.txt
           cat listing.txt
+          sha256sum esp.img out/polaris-esp/EFI/UniXNU/Payloads/kernel.macho out/polaris-esp/EFI/UniXNU/Payloads/launchd.macho > sha256sums.txt
+          cat sha256sums.txt
+          gzip -9 -c esp.img > esp.img.gz
+          ls -la esp.img esp.img.gz
       - uses: actions/upload-artifact@v4
         with:
           name: mockfs-esp-image
           path: |
             esp.img
+            esp.img.gz
+            sha256sums.txt
             listing.txt
             listing-root.txt
+            out/polaris-esp/EFI/UniXNU/unixnu.toml
             out/polaris-esp/esp.json

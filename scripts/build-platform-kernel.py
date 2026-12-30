@@ -29,6 +29,8 @@ def main():
     parser.add_argument('-j', '--jobs', type=int, default=4)
     parser.add_argument('--defconfig', default='polaris_defconfig',
                         help='configs/ name; a [kernel.prelink] section additionally prelinks against the IPSW kernelcache')
+    parser.add_argument('--no-prelink', action='store_true',
+                        help='skip the optional board.toml [kernel.prelink] pass; emit pure source kernel')
     args = parser.parse_args()
     if platform.system() != 'Darwin' or not shutil.which('xcodebuild'):
         parser.error('this step requires macOS with Xcode and the iPhoneOS SDK')
@@ -116,7 +118,7 @@ def main():
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, destination)
     prelinked = None
-    if ctx.board.get('kernel', {}).get('prelink'):
+    if not args.no_prelink and ctx.board.get('kernel', {}).get('prelink'):
         print('Prelink pass: composing with the original iPadOS 17 kernelcache', flush=True)
         prelinked = kernel.prelink(ctx)
         print(f'PASS: prelinked kernel {prelinked} sha256 '

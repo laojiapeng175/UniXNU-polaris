@@ -75,7 +75,8 @@ def empty_nvram_proxy():
             ('nvram-proxy-data', bytes(image))]
 
 
-def build(*, cpu_count=1, dram_size=DRAM_SIZE_6, owned_memory_size=0x40000000, seed=None):
+def build(*, cpu_count=1, dram_size=DRAM_SIZE_6, owned_memory_size=0x40000000, seed=None,
+           root_ramdisk=False):
     if cpu_count not in range(1, 9):
         raise ValueError('cpu count must be 1..8')
     if dram_size not in (DRAM_SIZE_6, DRAM_SIZE_8):
@@ -109,7 +110,7 @@ def build(*, cpu_count=1, dram_size=DRAM_SIZE_6, owned_memory_size=0x40000000, s
             ('darwinboot-memory-range', u64(DRAM_BASE, dram_size)),
             ('crypto-hash-method', b'sha2-384\0'),
             *empty_nvram_proxy(),
-        ], [node('memory-map'), node('manifest-properties')]),
+        ], [node('memory-map', [('RAMDisk', bytes(16))] if root_ramdisk else ()), node('manifest-properties')]),
         node('cpus', [('#address-cells', u32(1)), ('#size-cells', u32(0))], cpus),
         node('psci', [('compatible', b'arm,psci-1.0\0'), ('method', b'smc\0')]),
         node('defaults', [('sleep-disabled', u32(1))]), node('options'),
